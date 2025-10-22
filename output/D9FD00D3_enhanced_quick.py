@@ -1985,6 +1985,18 @@ def main():
     screen.update()
     print(f"Enhanced drawing complete! Circles: 3, Rectangles: 71, Triangles: 2, Polygons: 401")
 
+    # Save the canvas to an image file
+    try:
+        from PIL import Image, EpsImagePlugin
+        import io
+        print("Saving image...")
+        ps_data = screen.getcanvas().postscript(colormode='color')
+        img = Image.open(io.BytesIO(ps_data.encode('utf-8')))
+        img.save('D9FD00D3_enhanced_quick_output.jpg', 'jpeg')
+        print("Image saved as D9FD00D3_enhanced_quick_output.jpg")
+    except Exception as e:
+        print(f"Could not save image: {e}")
+
 
 if __name__ == "__main__":
     main()

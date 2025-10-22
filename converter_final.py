@@ -1,33 +1,20 @@
-#!/usr/bin/env python3
-"""
-Final Image to Turtle Drawing Converter
-
-This definitive version aims for a near-perfect conversion by implementing an advanced
-stroke/fill separation logic, adaptive smoothing, and artifact filtering. It mimics
-the human artist's process of filling colors first, then drawing outlines.
-
-Author: Generated with Claude Code
-Date: 2025-10-22
-"""
-
 import argparse
 import cv2
 import numpy as np
 from sklearn.cluster import KMeans
 import os
 import sys
-import math
-from scipy.interpolate import splprep, splev
 
-class FinalImageToTurtleConverter:
+class FinalImageToTurtleConverterV6:
     """
-    The definitive converter that intelligently separates strokes from fills
-    to produce clean, artist-like turtle drawings.
+    V6: The Restoration. Uses a professional stylization workflow with Guided Filtering
+    to smooth gradients while preserving essential edges, and separates fill/stroke
+    extraction for a clean, artistic result.
     """
 
-    def __init__(self, target_width=500):
+    def __init__(self, target_width=600):
         self.target_width = target_width
-        self.original_image_gray = None
+        self.original_image = None
         self.edge_map = None
 
     def load_and_preprocess_image(self, image_path):
@@ -35,234 +22,174 @@ class FinalImageToTurtleConverter:
             raise FileNotFoundError(f"Image file not found: {image_path}")
 
         image = cv2.imread(image_path)
-        if image is None:
-            raise ValueError(f"Cannot read image file: {image_path}")
+        if image is None: raise ValueError(f"Cannot read image file: {image_path}")
 
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-
-        # Apply bilateral filter for edge-preserving smoothing
-        image = cv2.bilateralFilter(image, 9, 75, 75)
-
+        
         height, width = image.shape[:2]
         aspect_ratio = height / width
         target_height = int(self.target_width * aspect_ratio)
 
-        # Store a grayscale version for edge detection
-        self.original_image_gray = cv2.cvtColor(cv2.resize(image, (self.target_width, target_height)), cv2.COLOR_RGB2GRAY)
-
-        resized_image = cv2.resize(image, (self.target_width, target_height), interpolation=cv2.INTER_AREA)
-        print(f"Image loaded and preprocessed: {width}x{height} -> {self.target_width}x{target_height}")
-        return resized_image
+        self.original_image = cv2.resize(image, (self.target_width, target_height), interpolation=cv2.INTER_AREA)
+        
+        print(f"Image loaded and preprocessed to {self.target_width}x{target_height}")
+        return self.original_image
 
     def create_edge_map(self):
-        """
-        Creates a Canny edge map from the grayscale image to identify true strokes.
-        """
-        print("Creating edge map for stroke detection...")
-        # Use adaptive thresholds for Canny edge detection
-        median_intensity = np.median(self.original_image_gray)
-        lower_threshold = int(max(0, 0.7 * median_intensity))
-        upper_threshold = int(min(255, 1.3 * median_intensity))
-        
-        self.edge_map = cv2.Canny(self.original_image_gray, lower_threshold, upper_threshold)
-        
-        # Dilate the edges slightly to make matching easier
-        kernel = np.ones((2,2), np.uint8)
-        self.edge_map = cv2.dilate(self.edge_map, kernel, iterations=1)
+        print("Creating edge map for stroke extraction...")
+        gray_image = cv2.cvtColor(self.original_image, cv2.COLOR_RGB2GRAY)
+        median_intensity = np.median(gray_image)
+        lower_threshold = int(max(0, 0.5 * median_intensity))
+        upper_threshold = int(min(255, 1.5 * median_intensity))
+        self.edge_map = cv2.Canny(gray_image, lower_threshold, upper_threshold)
         print("Edge map created.")
 
-    def quantize_colors(self, image, n_colors=16):
+    def stylize_with_guided_filter(self, image, n_colors=32):
+        print("Quantizing colors and applying guided filter for stylization...")
+        # 1. Quantize colors
         pixels = image.reshape(-1, 3)
         kmeans = KMeans(n_clusters=n_colors, random_state=42, n_init=10)
         kmeans.fit(pixels)
-        dominant_colors = kmeans.cluster_centers_.astype(int)
-        quantized_pixels = kmeans.cluster_centers_[kmeans.labels_].astype(int)
-        quantized_image = quantized_pixels.reshape(image.shape)
-        print(f"Colors quantized to {n_colors} dominant colors.")
-        return quantized_image.astype(np.uint8), dominant_colors
+        dominant_colors = kmeans.cluster_centers_.astype(np.uint8)
+        labels = kmeans.labels_.reshape(image.shape[:2])
+        quantized_image = dominant_colors[labels]
 
-    def is_stroke_contour(self, contour):
-        """
-        Determines if a contour is a stroke by checking its overlap with the edge map.
-        """
-        # Create a mask for the contour
-        mask = np.zeros(self.edge_map.shape, dtype=np.uint8)
-        cv2.drawContours(mask, [contour], -1, 255, 1)
-
-        # Find where the contour and edge map overlap
-        overlap = cv2.bitwise_and(mask, self.edge_map)
+        # 2. Apply Guided Filter
+        # The original image will "guide" the smoothing of the quantized image.
+        # This smooths within regions without blurring over important edges.
+        stylized_image = cv2.ximgproc.guidedFilter(
+            guide=self.original_image, 
+            src=quantized_image, 
+            radius=5, 
+            eps=1000, 
+            dDepth=-1
+        )
         
-        # If a significant portion of the contour overlaps with an edge, it's a stroke
-        overlap_pixels = np.sum(overlap > 0)
-        contour_pixels = np.sum(mask > 0)
+        # 3. Re-quantize the smoothed image to snap colors back to the palette
+        pixels = stylized_image.reshape(-1, 3)
+        kmeans = KMeans(n_clusters=n_colors, random_state=42, n_init=10)
+        kmeans.fit(pixels)
+        final_colors = kmeans.cluster_centers_.astype(np.uint8)
+        final_labels = kmeans.labels_.reshape(image.shape[:2])
+        final_image = final_colors[final_labels]
 
-        if contour_pixels == 0:
-            return False
-            
-        return (overlap_pixels / contour_pixels) > 0.5
+        print("Stylization complete.")
+        return final_image, final_colors
 
-    def simplify_and_smooth_path(self, contour, is_stroke):
-        """
-        Applies adaptive simplification and smoothing based on contour type.
-        """
-        if len(contour) < 4:
-            return contour.reshape(-1, 2).tolist()
-
-        if is_stroke:
-            # For strokes, prioritize smoothness
-            epsilon = 0.005 * cv2.arcLength(contour, True)
-            simplified = cv2.approxPolyDP(contour, epsilon, True)
-            
-            points = simplified.reshape(-1, 2)
-            if len(points) < 4:
-                return points.tolist()
-
-            try:
-                # Spline interpolation for smooth curves
-                tck, u = splprep([points[:, 0], points[:, 1]], s=1.0, per=0)
-                u_new = np.linspace(u.min(), u.max(), 50)
-                x_new, y_new = splev(u_new, tck, der=0)
-                return np.column_stack((x_new, y_new)).astype(int).tolist()
-            except:
-                return points.tolist() # Fallback
-        else:
-            # For fills, prioritize shape accuracy with moderate simplification
-            epsilon = 0.008 * cv2.arcLength(contour, True)
-            simplified = cv2.approxPolyDP(contour, epsilon, True)
-            return simplified.reshape(-1, 2).tolist()
-
-    def extract_and_classify_contours(self, quantized_image, dominant_colors):
-        height, width = quantized_image.shape[:2]
+    def extract_contours(self, stylized_image, all_colors):
+        print("Extracting final fill and stroke contours...")
+        height, width = stylized_image.shape[:2]
         all_contours_data = []
 
-        for i, color in enumerate(dominant_colors):
-            mask = cv2.inRange(quantized_image, color, color)
-            contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
-
-            if hierarchy is None:
-                continue
-
-            for j, contour in enumerate(contours):
-                area = cv2.contourArea(contour)
-                if area < 15:  # Artifact filtering
-                    continue
-
-                is_stroke = self.is_stroke_contour(contour)
-                
-                # Refined stroke classification
-                color_brightness = np.mean(color)
-                if color_brightness < 40 and area < 500: # Dark, relatively small shapes are likely strokes
-                    is_stroke = True
-
-                path_points = self.simplify_and_smooth_path(contour, is_stroke)
-
-                # Convert coordinates to Turtle system
-                turtle_path = [[int(x - width / 2), int(height / 2 - y)] for x, y in path_points]
-
-                # Layer order: Fills first, then strokes
-                layer_order = 1 if is_stroke else 0
-
+        # --- 1. Extract Fill Contours ---
+        unique_colors = np.unique(stylized_image.reshape(-1, 3), axis=0)
+        for color in unique_colors:
+            mask = cv2.inRange(stylized_image, color, color)
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for contour in contours:
+                if cv2.contourArea(contour) < 20: continue
+                path = cv2.approxPolyDP(contour, 1.0, True).reshape(-1, 2).tolist()
                 all_contours_data.append({
-                    'color': tuple(int(c) for c in color),
-                    'path': turtle_path,
-                    'type': 'stroke' if is_stroke else 'fill',
-                    'layer_order': layer_order,
-                    'area': area
+                    'type': 'fill', 'path': path, 'color': tuple(color), 'area': cv2.contourArea(contour)
                 })
 
-        # Sort by layer (fills then strokes), and by area (larger first)
-        all_contours_data.sort(key=lambda c: (c['layer_order'], -c['area']))
+        # --- 2. Extract Stroke Contours ---
+        # Find the darkest color from the palette to use for strokes
+        stroke_color = min(all_colors, key=lambda c: np.mean(c))
         
-        print(f"Extracted and classified {len(all_contours_data)} contours.")
+        stroke_contours, _ = cv2.findContours(self.edge_map, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for contour in stroke_contours:
+            if cv2.arcLength(contour, True) < 10: continue # Filter by length for strokes
+            path = cv2.approxPolyDP(contour, 0.8, True).reshape(-1, 2).tolist()
+            all_contours_data.append({
+                'type': 'stroke', 'path': path, 'color': tuple(stroke_color), 'area': cv2.contourArea(contour)
+            })
+
+        # Sort for drawing: fills then strokes, larger fills first
+        all_contours_data.sort(key=lambda c: (0 if c['type'] == 'fill' else 1, -c['area']))
+        
+        print(f"Finalized to {len(all_contours_data)} contours.")
         return all_contours_data
 
     def generate_turtle_code(self, contour_data, output_path):
-        height, width = self.original_image_gray.shape
+        height, width = self.original_image.shape[:2]
         
-        code = [
-            "#!/usr/bin/env python3",
-            "import turtle",
-            "",
-            "# --- Setup ---",
-            "screen = turtle.Screen()",
-            f"screen.setup({width}, {height})",
-            "screen.title('Final Turtle Drawing')",
-            "screen.tracer(0, 0)",
-            "t = turtle.Turtle()",
-            "t.speed(0)",
-            "t.hideturtle()",
-            "",
-            "def draw_fill(path, color):",
-            "    t.penup()",
-            "    t.goto(path[0])",
-            "    t.pendown()",
-            "    t.color(tuple(c/255.0 for c in color))",
-            "    t.begin_fill()",
-            "    for point in path[1:]:",
-            "        t.goto(point)",
-            "    t.goto(path[0]) # Close the shape",
-            "    t.end_fill()",
-            "",
-            "def draw_stroke(path, color):",
-            "    t.penup()",
-            "    t.goto(path[0])",
-            "    t.pendown()",
-            "    t.color(tuple(c/255.0 for c in color))",
-            "    t.width(2)",
-            "    for point in path[1:]:",
-            "        t.goto(point)",
-            "",
-            "# --- Drawing ---",
-            "print('Starting drawing...')",
-        ]
+        code_template = f"""#!/usr/bin/env python3
+import turtle
 
+screen = turtle.Screen()
+screen.setup({width}, {height})
+screen.title('Final Turtle Drawing V6')
+screen.tracer(0, 0)
+t = turtle.Turtle()
+t.speed(0)
+t.hideturtle()
+
+def draw_fill(path, color):
+    if not path: return
+    t.penup()
+    t.goto(path[0])
+    t.pendown()
+    t.pencolor(color)
+    t.fillcolor(color)
+    t.begin_fill()
+    for point in path[1:]:
+        t.goto(point)
+    t.goto(path[0])
+    t.end_fill()
+
+def draw_stroke(path, color):
+    if not path or len(path) < 2: return
+    t.penup()
+    t.goto(path[0])
+    t.pendown()
+    t.pencolor(color)
+    t.width(1.5) # Finer stroke
+    for point in path[1:]:
+        t.goto(point)
+
+print('Starting drawing...')
+"""
+        drawing_commands = []
         for contour in contour_data:
-            path_str = str(contour['path'])
-            color_str = str(contour['color'])
+            turtle_path = [[int(p[0] - width/2), int(height/2 - p[1])] for p in contour['path']]
+            path_str = str(turtle_path)
+            color = contour['color']
+            color_str = f"({color[0]/255.0:.3f}, {color[1]/255.0:.3f}, {color[2]/255.0:.3f})"
+            
             if contour['type'] == 'fill':
-                code.append(f"draw_fill({path_str}, {color_str})")
-            else: # stroke
-                code.append(f"draw_stroke({path_str}, {color_str})")
+                drawing_commands.append(f"draw_fill({path_str}, {color_str})")
+            else:
+                drawing_commands.append(f"draw_stroke({path_str}, {color_str})")
 
-        code.extend([
-            "",
-            "# --- Finalize ---",
-            "screen.update()",
-            "print('Drawing complete!')",
-            "turtle.done()"
-        ])
-
-        with open(output_path, 'w', encoding='utf-8') as f:
-            f.write('\n'.join(code))
+        final_code = code_template + "\n".join(drawing_commands) + "\nscreen.update()\nprint('Drawing complete!')\nturtle.done()"
+        
+        with open(output_path, 'w', encoding='utf-8') as f: f.write(final_code)
         print(f"Final turtle script generated: {output_path}")
 
-    def convert(self, input_path, output_path, n_colors=16):
+    def convert(self, input_path, output_path, n_colors=32):
         try:
             image = self.load_and_preprocess_image(input_path)
             self.create_edge_map()
-            quantized_image, dominant_colors = self.quantize_colors(image, n_colors)
-            contour_data = self.extract_and_classify_contours(quantized_image, dominant_colors)
+            stylized_image, final_colors = self.stylize_with_guided_filter(image, n_colors)
+            contour_data = self.extract_contours(stylized_image, final_colors.tolist())
             self.generate_turtle_code(contour_data, output_path)
             print(f"\nConversion successful!")
-            print(f"Run 'python {output_path}' to see the final drawing.")
         except Exception as e:
-            print(f"An error occurred: {e}")
+            print(f"An error occurred: {e}", file=sys.stderr)
             sys.exit(1)
 
 def main():
-    parser = argparse.ArgumentParser(description='Final Image to Turtle Drawing Converter')
+    parser = argparse.ArgumentParser(description='Final Image to Turtle Drawing Converter V6')
     parser.add_argument('-i', '--input', required=True, help='Input image path')
     parser.add_argument('-o', '--output', required=True, help='Output Python script path')
-    parser.add_argument('-c', '--colors', type=int, default=24, help='Number of colors (default: 24)')
+    parser.add_argument('-c', '--colors', type=int, default=32, help='Number of colors (default: 32)')
     parser.add_argument('-w', '--width', type=int, default=600, help='Processing width (default: 600)')
     args = parser.parse_args()
 
-    if not (2 <= args.colors <= 256):
-        print("Error: Number of colors must be between 2 and 256.")
-        sys.exit(1)
-
-    converter = FinalImageToTurtleConverter(target_width=args.width)
+    converter = FinalImageToTurtleConverterV6()
     converter.convert(args.input, args.output, args.colors)
 
 if __name__ == "__main__":
     main()
+
